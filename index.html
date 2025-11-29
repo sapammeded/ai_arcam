@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+  <title>AR Kacamata Konsep (Camera + GPS + Place Name)</title>
+  <style>
+    html,body{
+      height:100%;
+      margin:0;
+      font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;
+      background:#111;
+      color:#eee;
+      -webkit-font-smoothing:antialiased;
+    }
+
+    .app{
+      height:100%;
+      width:100%;
+      display:flex;
+      flex-direction:column;
+      gap:8px;
+      padding:8px;
+      box-sizing:border-box;
+    }
+
+    .viewer{
+      position:relative;
+      flex:1;
+      min-height:300px;
+      border-radius:12px;
+      overflow:hidden;
+      background:#000;
+      display:flex;
+      align-items:center;
+      justify-content:center;
+    }
+
+    video{
+      width:100%;
+      height:100%;
+      object-fit:cover;
+      transform:scaleX(-1); /* optional: mirror for selfie; we will flip for rear camera if needed */
+    }
+
+    /* overlay card (AR text) */
+    .overlay {
+      position:absolute;
+      top:12px;
+      left:12px;
+      right:12px;
+      pointer-events:none; /* don't block camera touch */
+      display:flex;
+      flex-direction:column;
+      gap:6px;
+      z-index:3;
+    }
+
+    .card {
+      background:rgba(0,0,0,0.45);
+      backdrop-filter:blur(6px);
+      color:#fff;
+      padding:8px 12px;
+      border-radius:8px;
+      max-width:calc(100% - 24px);
+      box-shadow:0 6px 18px rgba(0,0,0,0.6);
+      pointer-events:auto;
+    }
+
+    .small { font-size:13px; opacity:0.9 }
+    .big { font-size:18px; font-weight:700 }
+
+    .controls{
+      display:flex;
+      gap:8px;
+      align-items:center;
+      flex-wrap:wrap;
+      margin-top:6px;
+    }
+
+    button {
+      background:#1f6feb;
+      color:white;
+      border:0;
+      padding:8px 12px;
+      border-radius:8px;
+      font-weight:600;
+      cursor:pointer;
+    }
+    button.ghost {
+      background:transparent;
+      border:1px solid rgba(255,255,255,0.08);
+    }
+
+    footer{
+      font-size:12px;
+      opacity:0.9;
+      text-align:center;
+      margin-top:6px;
+    }
+
+    /* small status row */
+    .status {
+      display:flex;
+      gap:10px;
+      align-items:center;
+      font-size:13px;
+      opacity:0.95;
+    }
+
+    .badge {
+      background:rgba(255,255,255,0.06);
+      padding:6px 8px;
+      border-radius:999px;
+    }
+
+    /* camera flip icon */
+    .icon {
+      width:16px;height:16px;vertical-align:middle;display:inline-block;
+    }
+
+    @media (prefers-color-scheme: light) {
+      body{ background:#f6f8fb; color:#111 }
+      .card{ background: rgba(255,255,255,0.75); color:#111 }
+      button { background:#0b63d6; color:white }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="viewer" id="viewer">
+      <video id="video" autoplay playsinline></video>
+
+      <div class="overlay" id="overlay">
+        <div class="card" id="cardMain">
+          <div class="big" id="placeName">Mencari lokasi...</div>
+          <div class="small" id="coords">Lat: -- , Lon: --</div>
+          <div class="small" id="accuracy">Akurasi: -- meter</div>
+
+          <div class="controls" style="margin-top:8px;">
+            <button id="toggleAuto">Auto: ON</button>
+            <button id="flipCam" class="ghost" title="Ganti kamera">Flip Camera</button>
+            <button id="snapshot" class="ghost">Snapshot</button>
+            <button id="share" class="ghost">Bagikan Lokasi</button>
+          </div>
+          <div style="height:6px"></div>
+          <div class="status">
+            <div class="badge" id="gpsStatus">GPS: -</div>
+            <div class="badge" id="cameraStatus">Camera: -</div>
+            <div class="badge" id="provider">Geocoding: Nominatim</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      *Demo konsep AR overlay menggunakan kamera HP + Geolocation + Reverse-geocoding.<br>
+      Catatan: untuk produksi gunakan API reverse-geocode berbayar (Google Places/Maps) agar lebih andal.
+    </footer>
+  </div>
+
+  <script>
+    /* ===========================
+       Konfigurasi opsi (edit jika perlu)
+       =========================== */
+    const CONFIG = {
+      // Pilih provider 'nominatim' atau 'google'
+      geocodeProvider: 'nominatim', // 'nominatim' | 'google'
+      // Jika pakai Google Geocoding API, masukkan API key di bawah
+      googleApiKey: '', // <-- kalau pake Google, isi key di sini
+      // Interval auto update lokasi & reverse geocode (ms)
+      autoInterval: 3000,
+      // apakah otomatis menjalankan geocode pada start
+      autoModeDefault: true,
+      // Opsi getUserMedia constraints
+      videoConstraints: { facingMode: { ideal: "environment" } } // rear camera
+    };
+
+    /* ===========================
+       Element refs
+       =========================== */
+    const video = document.getElementById('video');
+    const placeNameEl = document.getElementById('placeName');
+    const coordsEl = document.getElementById('coords');
+    const accuracyEl = document.getElementById('accuracy');
+    const gpsStatusEl = document.getElementById('gpsStatus');
+    const cameraStatusEl = document.getElementById('cameraStatus');
+    const providerEl = document.getElementById('provider');
+
+    const toggleAutoBtn = document.getElementById('toggleAuto');
+    const flipCamBtn = document.getElementById('flipCam');
+    const snapshotBtn = document.getElementById('snapshot');
+    const shareBtn = document.getElementById('share');
+
+    providerEl.textContent = 'Geocoding: ' + (CONFIG.geocodeProvider === 'google' ? 'Google' : 'Nominatim');
+
+    /* ===========================
+       State
+       =========================== */
+    let stream = null;
+    let usingFront = false; // we try rear (environment) initially
+    let watchId = null;
+    let lastCoords = null;
+    let autoMode = CONFIG.autoModeDefault;
+    let autoTimer = null;
+
+    /* ===========================
+       Camera functions
+       =========================== */
+    async function startCamera() {
+      stopCamera();
+      cameraStatusEl.textContent = 'Meminta izin kamera...';
+      try {
+        const constraints = { video: CONFIG.videoConstraints, audio: false };
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        video.srcObject = stream;
+        cameraStatusEl.textContent = 'Aktif';
+      } catch (err) {
+        console.error('Camera error', err);
+        cameraStatusEl.textContent = 'Gagal: ' + (err.message || err.name);
+        alert('Gagal mengakses kamera. Pastikan izin diberikan dan situs dilayani melalui HTTPS.');
+      }
+    }
+
+    function stopCamera() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+        video.srcObject = null;
+      }
+    }
+
+    async function flipCamera() {
+      // toggle facingMode between environment and user
+      usingFront = !usingFront;
+      CONFIG.videoConstraints = { facingMode: (usingFront ? 'user' : 'environment') };
+      cameraStatusEl.textContent = 'Mengganti kamera...';
+      await startCamera();
+      cameraStatusEl.textContent = 'Aktif (' + (usingFront ? 'selfie' : 'rear') + ')';
+    }
+
+    /* ===========================
+       Geolocation functions
+       =========================== */
+
+    function startGeolocation() {
+      if (!('geolocation' in navigator)) {
+        gpsStatusEl.textContent = 'Geolocation tidak tersedia';
+        alert('Geolocation API tidak tersedia pada browser ini.');
+        return;
+      }
+      gpsStatusEl.textContent = 'Meminta izin GPS...';
+      // menggunakan watchPosition agar selalu update lokasi
+      watchId = navigator.geolocation.watchPosition(pos => {
+        lastCoords = pos.coords;
+        gpsStatusEl.textContent = 'Terhubung';
+        updateDisplayCoords(pos.coords);
+      }, err => {
+        console.error('GPS error', err);
+        gpsStatusEl.textContent = 'GPS error: ' + err.message;
+      }, {
+        enableHighAccuracy: true,
+        maximumAge: 1000,
+        timeout: 10000
+      });
+    }
+
+    function stopGeolocation() {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        gpsStatusEl.textContent = 'GPS: berhenti';
+      }
+    }
+
+    function updateDisplayCoords(coords) {
+      coordsEl.textContent = `Lat: ${coords.latitude.toFixed(6)} , Lon: ${coords.longitude.toFixed(6)}`;
+      accuracyEl.textContent = `Akurasi: ${Math.round(coords.accuracy)} m`;
+    }
+
+    /* ===========================
+       Reverse geocoding
+       =========================== */
+
+    async function reverseGeocode(lat, lon) {
+      if (CONFIG.geocodeProvider === 'google') {
+        if (!CONFIG.googleApiKey) {
+          console.warn('Google API key kosong, fallback ke Nominatim');
+          return reverseGeocodeNominatim(lat, lon);
+        }
+        return reverseGeocodeGoogle(lat, lon);
+      } else {
+        return reverseGeocodeNominatim(lat, lon);
+      }
+    }
+
+    async function reverseGeocodeNominatim(lat, lon) {
+      // Nominatim usage: please respect usage policy and rate limits.
+      // Add &email=some@domain.com if you have one to identify your app.
+      try {
+        const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&zoom=18&addressdetails=1`;
+        const res = await fetch(url, {
+          headers: {
+            'Accept': 'application/json'
+            // Note: Browsers won't let us set User-Agent.
+          }
+        });
+        if (!res.ok) throw new Error('Nominatim error: ' + res.status);
+        const data = await res.json();
+        // data.display_name contains place name; address object has structured fields
+        return {
+          provider: 'nominatim',
+          displayName: data.display_name || (data.address && Object.values(data.address).join(', ')) || 'Tidak ada nama',
+          raw: data
+        };
+      } catch (e) {
+        console.error('Nominatim fail', e);
+        return { provider: 'nominatim', displayName: 'Gagal mendapatkan nama', raw: null };
+      }
+    }
+
+    async function reverseGeocodeGoogle(lat, lon) {
+      try {
+        const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${encodeURIComponent(lat)},${encodeURIComponent(lon)}&key=${encodeURIComponent(CONFIG.googleApiKey)}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('Google Geocode error: ' + res.status);
+        const data = await res.json();
+        if (data.status !== 'OK' || !data.results || data.results.length === 0) {
+          return { provider: 'google', displayName: 'Tidak ada nama (Google)', raw: data };
+        }
+        // prefer formatted_address of first result
+        return { provider: 'google', displayName: data.results[0].formatted_address, raw: data };
+      } catch (e) {
+        console.error('Google geocode fail', e);
+        return { provider: 'google', displayName: 'Gagal (Google)', raw: null };
+      }
+    }
+
+    /* ===========================
+       Auto update loop
+       =========================== */
+    async function autoLoop() {
+      if (!autoMode) return;
+      if (!lastCoords) return; // belum ada coords
+      const lat = lastCoords.latitude;
+      const lon = lastCoords.longitude;
+      placeNameEl.textContent = 'Mencari nama lokasi...';
+      const info = await reverseGeocode(lat, lon);
+      placeNameEl.textContent = info.displayName || 'Tidak ada nama';
+      // schedule next
+      autoTimer = setTimeout(autoLoop, CONFIG.autoInterval);
+    }
+
+    function startAutoMode() {
+      autoMode = true;
+      toggleAutoBtn.textContent = 'Auto: ON';
+      if (autoTimer) clearTimeout(autoTimer);
+      autoLoop();
+    }
+    function stopAutoMode() {
+      autoMode = false;
+      toggleAutoBtn.textContent = 'Auto: OFF';
+      if (autoTimer) clearTimeout(autoTimer);
+      autoTimer = null;
+    }
+
+    /* ===========================
+       Snapshot / share helpers
+       =========================== */
+    snapshotBtn.addEventListener('click', async () => {
+      if (!video || !stream) {
+        alert('Kamera belum aktif');
+        return;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      // draw current video frame (unmirrored)
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      // draw overlay text
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(8, canvas.height - 100, canvas.width - 16, 88);
+      ctx.fillStyle = 'white';
+      ctx.font = '20px sans-serif';
+      ctx.fillText(placeNameEl.textContent || '', 18, canvas.height - 60);
+      ctx.font = '16px monospace';
+      ctx.fillText(coordsEl.textContent || '', 18, canvas.height - 34);
+      // open snapshot in new tab
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      const w = window.open('');
+      w.document.write('<title>Snapshot</title><img src="' + dataUrl + '" style="max-width:100%"/>');
+    });
+
+    shareBtn.addEventListener('click', async () => {
+      if (!lastCoords) {
+        alert('Koordinat belum tersedia');
+        return;
+      }
+      const lat = lastCoords.latitude.toFixed(6);
+      const lon = lastCoords.longitude.toFixed(6);
+      const text = `Lokasi: ${placeNameEl.textContent}\nLat: ${lat}, Lon: ${lon}`;
+      if (navigator.share) {
+        try {
+          await navigator.share({ title: 'Lokasi saya', text, url: `geo:${lat},${lon}` });
+        } catch (e) {
+          console.warn('Share failed', e);
+        }
+      } else {
+        prompt('Copy lokasi (CTRL+C):', `${text}\nhttps://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=18/${lat}/${lon}`);
+      }
+    });
+
+    /* ===========================
+       Buttons wiring
+       =========================== */
+    toggleAutoBtn.addEventListener('click', () => {
+      if (autoMode) stopAutoMode(); else startAutoMode();
+    });
+    flipCamBtn.addEventListener('click', flipCamera);
+
+    /* ===========================
+       Init on load
+       =========================== */
+    async function init() {
+      // start camera + gps
+      await startCamera();
+      startGeolocation();
+      if (autoMode) startAutoMode();
+
+      // show camera status detail
+      cameraStatusEl.textContent = 'Aktif';
+      // if video mirror not desired for rear camera, try to unmirror depending on facing
+      // For simplicity: don't change transform; users can flip camera manually.
+    }
+
+    // start
+    init();
+
+    // cleanup when page hidden/unloaded
+    window.addEventListener('pagehide', () => {
+      stopCamera();
+      stopGeolocation();
+      stopAutoMode();
+    });
+
+    // For debugging: expose some functions
+    window._conceptAR = { startCamera, stopCamera, startGeolocation, stopGeolocation, reverseGeocode };
+  </script>
+</body>
+</html>
